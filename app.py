@@ -17,6 +17,9 @@ from reportlab.lib.pagesizes import A4
 from reportlab.lib.styles import getSampleStyleSheet, ParagraphStyle
 from reportlab.lib.units import mm
 from reportlab.platypus import SimpleDocTemplate, Paragraph, Spacer, Table, TableStyle
+from openpyxl import Workbook
+from openpyxl.styles import Font, PatternFill, Alignment
+from openpyxl.utils import get_column_letter
 from database import get_db_connection, init_db
 
 logger = logging.getLogger(__name__)
@@ -30,6 +33,16 @@ mimetypes.add_type("text/javascript", ".js")
 app = Flask(__name__, static_folder='templates', static_url_path='/templates')
 app.secret_key = os.environ.get('SECRET_KEY', 'kesehatan_mental_super_secret_key_998877')
 init_db()
+
+
+@app.errorhandler(500)
+def handle_internal_server_error(error):
+    """Log unexpected request failures without exposing sensitive details."""
+    logger.exception('Internal server error on %s %s', request.method, request.path)
+    return jsonify({
+        'error': 'Terjadi kesalahan internal pada server.',
+        'path': request.path,
+    }), 500
 
 # Inisialisasi model FER sekali saat startup agar tidak reload setiap request.
 # Gunakan Haar cascade yang di-bundle bersama proyek — OpenCV 5.x tidak lagi
@@ -787,6 +800,167 @@ def admin_siswa_pdf(siswa_id):
     filename = f"laporan-asesmen-{safe_name}.pdf"
     return send_file(output, as_attachment=True, download_name=filename,
                      mimetype='application/pdf')
+
+
+# ── Admin API: Ekspor Seluruh Data ke Excel ───────────────────────────────────
+@app.route('/admin/export-excel')
+@admin_required
+def admin_export_excel():
+    """Ekspor profil siswa dan seluruh hasil asesmen yang dapat diakses admin."""
+    conn = get_db_connection()
+    try:
+        admin_school = session.get('admin_school')
+        school_clause = ' WHERE sekolah = ?' if admin_school else ''
+        school_params = (admin_school,) if admin_school else ()
+
+        students = conn.execute(
+            f'SELECT * FROM siswa{school_clause} ORDER BY created_at DESC',
+            school_params
+        ).fetchall()
+        student_ids = [student['id'] for student in students]
+
+        if student_ids:
+            placeholders = ','.join('?' for _ in student_ids)
+            query_params = tuple(student_ids)
+            kuesioner_rows = conn.execute(
+                f'SELECT * FROM hasil_kuesioner WHERE siswa_id IN ({placeholders}) '
+                'ORDER BY created_at DESC',
+                query_params
+            ).fetchall()
+            deteksi_rows = conn.execute(
+                f'SELECT * FROM hasil_deteksi WHERE siswa_id IN ({placeholders}) '
+                'ORDER BY created_at DESC',
+                query_params
+            ).fetchall()
+            fokus_rows = conn.execute(
+                f'SELECT * FROM hasil_fokus WHERE siswa_id IN ({placeholders}) '
+                'ORDER BY created_at DESC',
+                query_params
+            ).fetchall()
+        else:
+            kuesioner_rows = deteksi_rows = fokus_rows = []
+    finally:
+        conn.close()
+
+    student_by_id = {student['id']: student for student in students}
+
+    def parse_json(value):
+        if not value:
+            return {}
+        try:
+            return json.loads(value)
+        except (json.JSONDecodeError, TypeError):
+            return {}
+
+    def json_text(value):
+        return json.dumps(parse_json(value), ensure_ascii=False, separators=(',', ':'))
+
+    def excel_value(value):
+        """Prevent user-provided values from being interpreted as formulas."""
+        if isinstance(value, str) and value.startswith(('=', '+', '-', '@')):
+            return "'" + value
+        return value
+
+    def student_fields(student_id):
+        student = student_by_id[student_id]
+        return [student['id'], student['nama'], student['kelas'],
+                student['jurusan'], student['sekolah'], student['created_at']]
+
+    workbook = Workbook()
+    sheets = [
+        ('Data Siswa', [
+            'ID Siswa', 'Nama', 'Kelas', 'Jurusan', 'Sekolah', 'Terdaftar',
+            'Jumlah Kuesioner', 'Jumlah Deteksi Emosi', 'Jumlah Deteksi Fokus'
+        ]),
+        ('Hasil Kuesioner', [
+            'ID Hasil', 'ID Siswa', 'Nama', 'Kelas', 'Jurusan', 'Sekolah',
+            'Jenis Kuesioner', 'Label', 'Skor', 'Jawaban', 'Total',
+            'Kategori', 'Waktu Pengisian'
+        ]),
+        ('Deteksi Emosi', [
+            'ID Hasil', 'ID Siswa', 'Nama', 'Kelas', 'Jurusan', 'Sekolah',
+            'Path Video', 'Emosi Dominan', 'Data Emosi', 'Waktu Deteksi'
+        ]),
+        ('Deteksi Fokus', [
+            'ID Hasil', 'ID Siswa', 'Nama', 'Kelas', 'Jurusan', 'Sekolah',
+            'ID Sesi', 'Durasi (detik)', 'Jumlah Data', 'Rata-rata Fokus',
+            'Status Fokus', 'Data Gaze', 'Waktu Deteksi'
+        ])
+    ]
+
+    for index, (title, headers) in enumerate(sheets):
+        worksheet = workbook.active if index == 0 else workbook.create_sheet()
+        worksheet.title = title
+        worksheet.append(headers)
+        for cell in worksheet[1]:
+            cell.font = Font(bold=True, color='FFFFFF')
+            cell.fill = PatternFill('solid', fgColor='0F6264')
+            cell.alignment = Alignment(horizontal='center', vertical='center')
+        worksheet.freeze_panes = 'A2'
+        worksheet.auto_filter.ref = worksheet.dimensions
+
+    students_sheet = workbook['Data Siswa']
+    for student in students:
+        students_sheet.append([
+            *student_fields(student['id']),
+            student['count_kuesioner'] if 'count_kuesioner' in student.keys() else sum(
+                row['siswa_id'] == student['id'] for row in kuesioner_rows
+            ),
+            student['count_deteksi'] if 'count_deteksi' in student.keys() else sum(
+                row['siswa_id'] == student['id'] for row in deteksi_rows
+            ),
+            student['count_fokus'] if 'count_fokus' in student.keys() else sum(
+                row['siswa_id'] == student['id'] for row in fokus_rows
+            )
+        ])
+
+    kuesioner_sheet = workbook['Hasil Kuesioner']
+    for row in kuesioner_rows:
+        kuesioner_sheet.append([
+            row['id'], *student_fields(row['siswa_id'])[0:5],
+            row['kuesioner_type'], row['label'], json_text(row['scores']),
+            json_text(row['answers']), row['total'], row['category'], row['created_at']
+        ])
+
+    deteksi_sheet = workbook['Deteksi Emosi']
+    for row in deteksi_rows:
+        deteksi_sheet.append([
+            row['id'], *student_fields(row['siswa_id'])[0:5],
+            row['video_path'], row['dominant_emotion'], json_text(row['emotion_data']),
+            row['created_at']
+        ])
+
+    fokus_sheet = workbook['Deteksi Fokus']
+    for row in fokus_rows:
+        fokus_sheet.append([
+            row['id'], *student_fields(row['siswa_id'])[0:5],
+            row['session_id'], row['duration'], row['data_points'], row['avg_focus'],
+            json_text(row['status_counts']), json_text(row['gaze_data']), row['created_at']
+        ])
+
+    for worksheet in workbook.worksheets:
+        for row in worksheet.iter_rows():
+            for cell in row:
+                cell.value = excel_value(cell.value)
+                cell.alignment = Alignment(vertical='top', wrap_text=cell.column >= 7)
+        worksheet.auto_filter.ref = worksheet.dimensions
+        for column_cells in worksheet.columns:
+            column_letter = get_column_letter(column_cells[0].column)
+            max_length = max(len(str(cell.value or '')) for cell in column_cells)
+            worksheet.column_dimensions[column_letter].width = min(max(max_length + 2, 12), 45)
+
+    output = BytesIO()
+    try:
+        workbook.save(output)
+    except Exception:
+        logger.exception('Gagal membuat ekspor Excel untuk admin_school=%s', admin_school)
+        return jsonify({'error': 'Ekspor Excel gagal. Periksa log server untuk detailnya.'}), 500
+    output.seek(0)
+    filename = f"data-asesmen-siswa-{time.strftime('%Y%m%d-%H%M%S')}.xlsx"
+    return send_file(
+        output, as_attachment=True, download_name=filename,
+        mimetype='application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'
+    )
 
 
 # ── Admin API: Hapus Siswa ────────────────────────────────────────────────────
