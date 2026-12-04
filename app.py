@@ -1,4 +1,7 @@
-from flask import Flask, render_template, request, jsonify, redirect, url_for, session, flash, send_file
+from flask import (
+    Flask, Response, render_template, request, jsonify, redirect, url_for, session,
+    flash,
+)
 from werkzeug.security import check_password_hash
 from functools import wraps
 import mimetypes
@@ -792,14 +795,23 @@ def admin_siswa_pdf(siswa_id):
     try:
         SimpleDocTemplate(output, pagesize=A4, rightMargin=15 * mm, leftMargin=15 * mm,
                           topMargin=15 * mm, bottomMargin=15 * mm).build(story)
+        pdf_bytes = output.getvalue()
     except Exception:
         logger.exception('Gagal membuat PDF siswa_id=%s', siswa_id)
         return jsonify({'error': 'PDF gagal dibuat. Periksa log server untuk detailnya.'}), 500
-    output.seek(0)
+    finally:
+        output.close()
+
     safe_name = re.sub(r'[^A-Za-z0-9._-]+', '-', value_text(siswa['nama'])).strip('-._') or 'siswa'
     filename = f"laporan-asesmen-{safe_name}.pdf"
-    return send_file(output, as_attachment=True, download_name=filename,
-                     mimetype='application/pdf')
+    return Response(
+        pdf_bytes,
+        mimetype='application/pdf',
+        headers={
+            'Content-Disposition': f'attachment; filename="{filename}"',
+            'Cache-Control': 'private, no-store',
+        },
+    )
 
 
 # ── Admin API: Ekspor Seluruh Data ke Excel ───────────────────────────────────
@@ -817,28 +829,26 @@ def admin_export_excel():
             f'SELECT * FROM siswa{school_clause} ORDER BY created_at DESC',
             school_params
         ).fetchall()
-        student_ids = [student['id'] for student in students]
-
-        if student_ids:
-            placeholders = ','.join('?' for _ in student_ids)
-            query_params = tuple(student_ids)
-            kuesioner_rows = conn.execute(
-                f'SELECT * FROM hasil_kuesioner WHERE siswa_id IN ({placeholders}) '
-                'ORDER BY created_at DESC',
-                query_params
-            ).fetchall()
-            deteksi_rows = conn.execute(
-                f'SELECT * FROM hasil_deteksi WHERE siswa_id IN ({placeholders}) '
-                'ORDER BY created_at DESC',
-                query_params
-            ).fetchall()
-            fokus_rows = conn.execute(
-                f'SELECT * FROM hasil_fokus WHERE siswa_id IN ({placeholders}) '
-                'ORDER BY created_at DESC',
-                query_params
-            ).fetchall()
-        else:
-            kuesioner_rows = deteksi_rows = fokus_rows = []
+        assessment_school_clause = ' WHERE s.sekolah = ?' if admin_school else ''
+        assessment_params = (admin_school,) if admin_school else ()
+        kuesioner_rows = conn.execute(
+            'SELECT hk.* FROM hasil_kuesioner hk '
+            'JOIN siswa s ON s.id = hk.siswa_id' + assessment_school_clause +
+            ' ORDER BY hk.created_at DESC',
+            assessment_params
+        ).fetchall()
+        deteksi_rows = conn.execute(
+            'SELECT hd.* FROM hasil_deteksi hd '
+            'JOIN siswa s ON s.id = hd.siswa_id' + assessment_school_clause +
+            ' ORDER BY hd.created_at DESC',
+            assessment_params
+        ).fetchall()
+        fokus_rows = conn.execute(
+            'SELECT hf.* FROM hasil_fokus hf '
+            'JOIN siswa s ON s.id = hf.siswa_id' + assessment_school_clause +
+            ' ORDER BY hf.created_at DESC',
+            assessment_params
+        ).fetchall()
     finally:
         conn.close()
 
@@ -957,9 +967,10 @@ def admin_export_excel():
         return jsonify({'error': 'Ekspor Excel gagal. Periksa log server untuk detailnya.'}), 500
     output.seek(0)
     filename = f"data-asesmen-siswa-{time.strftime('%Y%m%d-%H%M%S')}.xlsx"
-    return send_file(
-        output, as_attachment=True, download_name=filename,
-        mimetype='application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'
+    return Response(
+        output.getvalue(),
+        mimetype='application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+        headers={'Content-Disposition': f'attachment; filename="{filename}"'}
     )
 
 
